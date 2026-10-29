@@ -2,7 +2,7 @@
 
 from rich.markup import escape
 
-from . import heroes, ui
+from . import heroes, modtable, ui
 from .config import get_setting, set_setting
 from .errors import DlmmError
 from .manifest import InstalledMod
@@ -30,19 +30,19 @@ def name_key(mod: InstalledMod) -> tuple:
 
 MOD_KEYS = {'character': character_key, 'time': time_key, 'name': name_key}
 
-BY_CHARACTER = SortOption('Character A→Z', lambda item: character_key(item.value))
-BY_TIME = SortOption('Newest first', lambda item: time_key(item.value))
-BY_NAME = SortOption('Name A→Z', lambda item: name_key(item.value))
+BY_CHARACTER = SortOption('Character A→Z', lambda item: character_key(item.value), 'Character')
+BY_TIME = SortOption('Newest first', lambda item: time_key(item.value), 'Downloaded')
+BY_NAME = SortOption('Name A→Z', lambda item: name_key(item.value), 'Mod')
 BY_SIMILARITY = SortOption('Similar names first')
 MOD_SORTS = (BY_CHARACTER, BY_TIME, BY_NAME)
 ARCHIVE_SORTS = (
-    SortOption('Newest first', lambda item: (-item.value.downloaded, item.value.name.casefold())),
-    SortOption('Name A→Z', lambda item: (item.value.name.casefold(),)),
+    SortOption('Newest first', lambda item: (-item.value.downloaded, item.value.name.casefold()), 'Downloaded'),
+    SortOption('Name A→Z', lambda item: (item.value.name.casefold(),), 'Archive'),
 )
 KINDS = {
-    'mods': (MOD_SORTS, MOD_SETTING),
-    'archives': (ARCHIVE_SORTS, ARCHIVE_SETTING),
-    'merge': ((BY_SIMILARITY, *MOD_SORTS), MERGE_SETTING),
+    'mods': (MOD_SORTS, MOD_SETTING, modtable.MOD_COLUMNS),
+    'archives': (ARCHIVE_SORTS, ARCHIVE_SETTING, modtable.ARCHIVE_COLUMNS),
+    'merge': ((BY_SIMILARITY, *MOD_SORTS), MERGE_SETTING, modtable.MOD_COLUMNS),
 }
 
 
@@ -77,10 +77,12 @@ def save_choice(setting: str, choice: SortChoice | None) -> None:
         ui.warn(f'Could not save the sort order: {escape(str(e))}')
 
 
-def pick_sorted(title: str, items: list[PickItem], kind: str = 'mods', default_index: int = 0) -> PickItem | None:
-    """pick() with the sorts of `kind` ('mods', 'archives' or 'merge'), remembering the choice."""
+def pick_sorted(title: str, items: list[PickItem], kind: str = 'mods', default_index: int = 0,
+                summary='', on_space=None) -> PickItem | None:
+    """pick() as a table with the sorts of `kind` ('mods', 'archives' or 'merge'), remembering the sort."""
     if kind not in KINDS:
         raise ValueError(f'Unknown picker kind: {kind}')
-    sorts, setting = KINDS[kind]
+    sorts, setting, columns = KINDS[kind]
     return pick(title, items, default_index, sorts=sorts, sort_choice=load_choice(setting),
-                on_sort=lambda choice: save_choice(setting, choice))
+                on_sort=lambda choice: save_choice(setting, choice),
+                columns=columns, summary=summary, on_space=on_space)

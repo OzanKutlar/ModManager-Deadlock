@@ -11,7 +11,7 @@ from rich.progress import BarColumn, DownloadColumn, Progress, TimeRemainingColu
 
 from . import (
     __version__, archives, backups, conflicts, gameinfo, heroes, installer, manifest, merger,
-    packer, protocol, sorting, toggler, units, violet, vpkmerge,
+    modtable, packer, protocol, sorting, toggler, units, violet, vpkmerge,
 )
 from .archives import ExtractedVpk
 from .config import get_setting, set_setting
@@ -21,7 +21,7 @@ from .game_paths import find_game
 from .gamebanana import RemoteFile, download, fetch_remote_file, parse_mod_link
 from .installer import InstallRequest
 from .manifest import InstalledMod
-from .picker import PickItem, confirm, pause, pick
+from .picker import PickItem, SpaceResult, confirm, pause, pick
 from .ui import console, dim, fail, info, ok, rule, warn
 
 MAX_MENU_ROUNDS = 200
@@ -63,19 +63,20 @@ CONFLICT_ACTIONS = (
     ('Skip the remaining conflicts', CONFLICT_STOP),
 )
 MENU_ACTIONS = (
-    ('Install mod from Downloads', 'install'),
-    ('Enable / disable mods', 'toggle'),
-    ('Characters', 'hero'),
-    ('Combine mods', 'merge'),
-    ('Pack a mod into one VPK', 'pack'),
-    ('Violet Fix mod', 'violet'),
-    ('Uninstall mod', 'uninstall'),
-    ('List installed mods', 'list'),
-    ('Check for conflicts', 'conflicts'),
-    ('Roll back a backup', 'rollback'),
-    ('Re-apply gameinfo.gi patch', 'patch'),
-    ('Status', 'status'),
+    ('Install mod from Downloads', 'install', 'newest archives first'),
+    ('Enable / disable mods', 'toggle', 'Space flips without leaving the table'),
+    ('Characters', 'hero', 'switch the active skin per character'),
+    ('Combine mods', 'merge', 'e.g. a skin and its separate voicelines'),
+    ('Pack a mod into one VPK', 'pack', 'vpkmerge, with undo'),
+    ('Violet Fix mod', 'violet', 'fix stale camera attachments'),
+    ('Uninstall mod', 'uninstall', 'removed files are backed up'),
+    ('List installed mods', 'list', ''),
+    ('Check for conflicts', 'conflicts', 'enabled mods replacing the same files'),
+    ('Roll back a backup', 'rollback', ''),
+    ('Re-apply gameinfo.gi patch', 'patch', 'after a game update'),
+    ('Status', 'status', ''),
 )
+EMPTY_MODS = 'No mods yet. Choose "Install mod from Downloads", or click 1-click install on GameBanana.'
 HERO_ACTIONS = (
     ('Switch the active mod for a character', 'switch'),
     ('List mods by character', 'list'),
@@ -143,21 +144,19 @@ def _pick_archive(folder: Path) -> Path | None:
         fail(f'No mod archives (.rar/.zip/.7z/.vpk) in {escape(str(folder))}.')
         return None
     installed = {m.source for m in manifest.load_mods()}
-    items = []
-    for item in found:
-        marker = ' · installed' if str(item.path.resolve()) in installed else ''
-        items.append(PickItem(item.name, item.hint + marker, item))
-    choice = sorting.pick_sorted(f'Select mod archive ({folder})', items, 'archives')
+    items = [modtable.archive_row(item, str(item.path.resolve()) in installed) for item in found]
+    choice = sorting.pick_sorted(f'Select mod archive ({folder})', items, 'archives',
+                                 summary=f'{len(found)} archive(s) found')
     return choice.value.path if choice else None
 
 
 def _mod_items(mods: list[InstalledMod]) -> list[PickItem]:
-    return [PickItem(f'{m.mark} {m.name}', m.hint, m) for m in mods]
+    return modtable.mod_rows(mods)
 
 
 def _pick_mod(mods: list[InstalledMod], title: str) -> InstalledMod | None:
     ordered = sorted(mods, key=lambda m: m.name.casefold())
-    choice = sorting.pick_sorted(title, _mod_items(ordered))
+    choice = sorting.pick_sorted(title, _mod_items(ordered), summary=modtable.summary(mods))
     return choice.value if choice else None
 
 
@@ -189,14 +188,12 @@ def _report_toggle(result: toggler.ToggleResult) -> None:
 
 
 def _print_mods(mods: list[InstalledMod], order: str = 'name') -> None:
-    for mod in sorting.sort_mods(mods, order):
-        colour = 'green' if mod.enabled else 'dim'
-        console.print(f'  [{colour}]{mod.mark}[/{colour}] {escape(mod.name)}  [dim]{escape(mod.hint)}[/dim]')
+    console.print(modtable.rich_table(sorting.sort_mods(mods, order)))
 
 
 def _print_by_hero(mods: list[InstalledMod]) -> None:
     for hero in manifest.list_heroes(mods):
-        rule(escape(hero))
+        rule(f'[{modtable.rich_style(hero)}]{escape(hero)}[/]')
         _print_mods(manifest.hero_members(mods, hero))
     others = [m for m in mods if not heroes.is_hero(m.hero)]
     if others:
@@ -320,7 +317,7 @@ def _hero_switch(args) -> int:
 def _hero_list(args) -> int:
     mods = manifest.load_mods()
     if not mods:
-        info('No mods installed by dlmm.')
+        info(EMPTY_MODS)
         return 0
     _print_by_hero(mods)
     return 0
@@ -361,7 +358,7 @@ def _apply_hero(mod: InstalledMod, value) -> int:
 
 def _hero_set(args) -> int:
     mods = manifest.load_mods()
-    target = _select_mod(mods, getattr(args, 'mod', None), 'Select mod', 'No mods installed by dlmm.')
+    target = _select_mod(mods, getattr(args, 'mod', None), 'Select mod', EMPTY_MODS)
     if target is None:
         return 0
     value = getattr(args, 'hero', None)
@@ -373,7 +370,7 @@ def _hero_set(args) -> int:
 
 
 def _hero_share(args) -> int:
-    target = _select_mod(manifest.load_mods(), getattr(args, 'mod', None), 'Select mod', 'No mods installed by dlmm.')
+    target = _select_mod(manifest.load_mods(), getattr(args, 'mod', None), 'Select mod', EMPTY_MODS)
     if target is None:
         return 0
     if target.exclusive:
@@ -514,7 +511,7 @@ def _confirm_duplicate(existing: InstalledMod) -> bool:
 
 
 def _install_into(archive: Path, name: str, game, mods: list[InstalledMod], query: str, args) -> int:
-    target = _select_mod(mods, query, 'Add files to which mod?', 'No mods installed by dlmm.')
+    target = _select_mod(mods, query, 'Add files to which mod?', EMPTY_MODS)
     if target is None:
         return 1
     request = InstallRequest(archive, name, into_mod_id=target.mod_id)
@@ -682,7 +679,7 @@ def _offer_unpatch(args) -> None:
 
 
 def cmd_uninstall(args) -> int:
-    target = _select_mod(manifest.load_mods(), args.name, 'Select mod to uninstall', 'No mods installed by dlmm.')
+    target = _select_mod(manifest.load_mods(), args.name, 'Select mod to uninstall', EMPTY_MODS)
     if target is None:
         return 0
     if not confirm(f'Uninstall {target.name} ({len(target.files)} file(s))?'):
@@ -729,19 +726,59 @@ def _flip(mod: InstalledMod) -> None:
         fail(escape(str(e)))
 
 
+def _quick_flip(mod: InstalledMod) -> str:
+    """Flip without prompts (Space in the table); enabling enforces the one-per-character rule."""
+    current = toggler.fresh(mod)
+    if current.enabled:
+        toggler.disable(current)
+        return f'Disabled {current.name}'
+    result = toggler.enable(current)
+    others = ', '.join(m.name for m in result.disabled_others)
+    suffix = f' · disabled {others} (same character)' if others else ''
+    return f'Enabled {current.name}{suffix}'
+
+
+def _space_flipper(flipped: list[str]):
+    def _on_space(item: PickItem) -> SpaceResult | None:
+        if not isinstance(item.value, InstalledMod):
+            return None
+        try:
+            status = _quick_flip(item.value)
+            flipped.append(item.value.mod_id)
+        except DlmmError as e:
+            status = f'✘ {e}'
+        mods = sorted(manifest.load_mods(), key=lambda m: m.name.casefold())
+        return SpaceResult(_mod_items(mods), status, modtable.summary(mods))
+    return _on_space
+
+
+def _check_flipped(flipped: list[str]) -> None:
+    """Conflict checks for mods enabled with Space, once the table is closed."""
+    for mod_id in dict.fromkeys(flipped):
+        mod = manifest.find_mod(mod_id)
+        if mod is not None and mod.enabled:
+            _check_conflicts(mod)
+
+
 def cmd_toggle(args) -> int:
-    index = 0
+    flipped: list[str] = []
+    on_space = _space_flipper(flipped)
+    selected = None
     for _ in range(MAX_MENU_ROUNDS):
         mods = sorted(manifest.load_mods(), key=lambda m: m.name.casefold())
         if not mods:
-            info('No mods installed by dlmm.')
-            return 0
-        choice = sorting.pick_sorted('Enable / disable mods (Enter flips, Esc when done)', _mod_items(mods),
-                                     default_index=index)
+            info(EMPTY_MODS)
+            break
+        index = next((i for i, m in enumerate(mods) if m.mod_id == selected), 0)
+        choice = sorting.pick_sorted(
+            'Enable / disable mods (Space flips and stays, Enter flips, Esc when done)', _mod_items(mods),
+            default_index=index, summary=modtable.summary(mods), on_space=on_space,
+        )
         if choice is None:
-            return 0
-        index = mods.index(choice.value)
-        _flip(choice.value)
+            break
+        selected = choice.value.mod_id
+        _flip(manifest.find_mod(selected) or choice.value)
+    _check_flipped(flipped)
     return 0
 
 
@@ -770,7 +807,7 @@ def cmd_list(args) -> int:
         return _hero_list(args)
     mods = manifest.load_mods()
     if not mods:
-        info('No mods installed by dlmm.')
+        info(EMPTY_MODS)
         return 0
     rule('Installed mods, newest first' if order == 'time' else 'Installed mods, A→Z')
     _print_mods(mods, order)
@@ -810,9 +847,7 @@ def _pick_merge_sources(mods: list[InstalledMod], target: InstalledMod) -> list[
         if not remaining:
             return chosen
         items = [PickItem(f'Done ({len(chosen)} selected)', '', DONE, pinned=True)]
-        items.extend(
-            PickItem(f'{m.mark} {m.name}', ('similar name · ' if hit else '') + m.hint, m) for m, hit in remaining
-        )
+        items.extend(modtable.mod_row(m, modtable.SIMILAR_NOTE if hit else ()) for m, hit in remaining)
         choice = sorting.pick_sorted(f'Combine into {target.name}: pick mods, then Done', items, 'merge',
                                      default_index=0 if chosen else 1)
         if choice is None:
@@ -829,7 +864,7 @@ def cmd_merge(args) -> int:
         info('You need at least two installed mods to combine.')
         return 0
     title = 'Select the mod to keep (others are merged into it)'
-    target = _select_mod(mods, getattr(args, 'target', None), title, 'No mods installed by dlmm.')
+    target = _select_mod(mods, getattr(args, 'target', None), title, EMPTY_MODS)
     if target is None:
         return 0
     sources = _pick_merge_sources(mods, target)
@@ -925,8 +960,16 @@ def _violet_items(mods: list[InstalledMod], checks: dict) -> list[PickItem]:
         items.append(PickItem(f'Fix all stale mods ({len(stale)})', 'originals are backed up', FIX_ALL, pinned=True))
     for mod in sorted(mods, key=lambda m: m.name.casefold()):
         check = checks.get(mod.mod_id)
-        items.append(PickItem(f'{mod.mark} {mod.name}', check.summary if check else mod.hint, mod))
+        note = ((check.summary, modtable.STATUS_STYLES.get(check.status, modtable.DIM)),) if check else ()
+        items.append(modtable.mod_row(mod, note))
     return items
+
+
+def _violet_summary(mods: list[InstalledMod], checks: dict) -> str:
+    if not checks:
+        return f'{modtable.summary(mods)} · choose Scan all mods to check them'
+    stale = sum(1 for c in checks.values() if c.stale_files)
+    return f'{modtable.summary(mods)} · {stale} stale'
 
 
 def _violet_fix(targets: list[InstalledMod], game) -> None:
@@ -976,7 +1019,7 @@ def cmd_violet(args) -> int:
     game = find_game(args.game_dir)
     mods = manifest.load_mods()
     if not mods:
-        info('No mods installed by dlmm.')
+        info(EMPTY_MODS)
         return 0
     if getattr(args, 'undo', False):
         return _violet_undo(args, mods)
@@ -987,7 +1030,8 @@ def cmd_violet(args) -> int:
         return 0
     checks = _violet_scan(mods, game) if getattr(args, 'all', False) else {}
     for _ in range(MAX_MENU_ROUNDS):
-        choice = sorting.pick_sorted('Violet Fix mod', _violet_items(mods, checks))
+        choice = sorting.pick_sorted('Violet Fix mod', _violet_items(mods, checks),
+                                     summary=_violet_summary(mods, checks))
         if choice is None:
             return 0
         if choice.value is SCAN_ALL:
@@ -1286,6 +1330,52 @@ def _offer_protocol_takeover() -> None:
         warn(f'Could not register the 1-click handler: {escape(str(e))}')
 
 
+def _game_part(args) -> tuple[str, str]:
+    try:
+        game = find_game(args.game_dir)
+        state = gameinfo.patch_state(gameinfo.read_gameinfo(game.gameinfo))
+    except DlmmError:
+        return 'game not found', 'bold ansiyellow'
+    if state == gameinfo.PATCHED:
+        return 'game patched ✔', 'ansigreen'
+    return 'gameinfo not patched', 'bold ansiyellow'
+
+
+def _clash_count(mods: list[InstalledMod]) -> int:
+    """Characters with more than one enabled exclusive mod."""
+    return sum(
+        1 for hero in manifest.list_heroes(mods)
+        if sum(1 for m in manifest.hero_members(mods, hero) if m.enabled and m.exclusive) > 1
+    )
+
+
+def _handler_part() -> tuple[str, str] | None:
+    if sys.platform != 'win32':
+        return None
+    try:
+        ours = protocol.is_ours(protocol.read_command())
+    except DlmmError:
+        return None
+    return ('1-click: dlmm', 'ansigreen') if ours else ('1-click: not dlmm', modtable.DIM)
+
+
+def _menu_header(args) -> tuple:
+    """Status line above the main menu as (text, style) parts; problems are yellow."""
+    parts = [_game_part(args)]
+    try:
+        mods = manifest.load_mods()
+    except DlmmError as e:
+        return (*parts, (f' · mods unavailable: {e}', 'bold ansiyellow'))
+    parts.append((f' · {modtable.summary(mods)}', modtable.DIM))
+    clashes = _clash_count(mods)
+    if clashes:
+        parts.append((f' · {clashes} character clash(es)', 'bold ansiyellow'))
+    handler = _handler_part()
+    if handler is not None:
+        parts.append((f' · {handler[0]}', handler[1]))
+    return tuple(parts)
+
+
 def _menu_args(args) -> argparse.Namespace:
     return argparse.Namespace(
         game_dir=args.game_dir, downloads=args.downloads, archive=None, name=None,
@@ -1307,10 +1397,10 @@ def interactive(args) -> int:
     _offer_protocol_takeover()
     _backfill_heroes()
     _warn_if_unpatched(args)
-    items = [PickItem(label, '', command) for label, command in MENU_ACTIONS]
+    items = [PickItem(label, hint, command) for label, command, hint in MENU_ACTIONS]
     items.append(PickItem('Quit', '', None))
     for _ in range(MAX_MENU_ROUNDS):
-        choice = pick('What do you want to do?', items)
+        choice = pick('What do you want to do?', items, summary=_menu_header(args))
         if choice is None or choice.value is None:
             return 0
         _run_menu_command(choice.value, args)
