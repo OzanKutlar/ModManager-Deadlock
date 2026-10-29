@@ -1,6 +1,7 @@
 """Table rows, colours and summary lines for mod screens (shared by the pickers and `list`)."""
 
 import zlib
+from dataclasses import replace
 
 from rich import box
 from rich.table import Table
@@ -34,6 +35,10 @@ MOD_COLUMNS = (
     Column('Notes', min_width=5, max_width=24, drop_order=1),
     Column('Downloaded', min_width=8, max_width=12, drop_order=3),
 )
+MERGE_COLUMNS = (Column('Merge', min_width=6, max_width=6), *MOD_COLUMNS)
+MERGE_KEEP = ('★ keep', 'bold ansicyan')
+MERGE_ADD = ('☑ add', 'bold ansigreen')
+MERGE_SKIP = ('☐', DIM)
 ARCHIVE_COLUMNS = (
     Column('Archive', min_width=12, max_width=70, flex=True),
     Column('Size', min_width=7, max_width=9, drop_order=1),
@@ -110,6 +115,35 @@ def mod_row(mod: InstalledMod, extra_notes=()) -> PickItem:
 
 def mod_rows(mods: list[InstalledMod]) -> list[PickItem]:
     return [mod_row(mod) for mod in mods]
+
+
+def merge_row(mod: InstalledMod, role: str = '', similar: bool = False) -> PickItem:
+    """A combine-screen row; role is 'keep' (pinned target), 'add' (marked) or '' (not marked)."""
+    base = mod_row(mod, SIMILAR_NOTE if similar else ())
+    mark = {'keep': MERGE_KEEP, 'add': MERGE_ADD}.get(role, MERGE_SKIP)
+    return replace(base, cells=(Cell(*mark), *base.cells), pinned=role == 'keep')
+
+
+def merge_summary(target: InstalledMod, sources: list[InstalledMod]) -> tuple:
+    """(text, style) parts: what is kept and what is added."""
+    parts = [('Keep ', DIM), (target.name, 'bold ansicyan')]
+    if not sources:
+        parts.append(('  ←  nothing marked yet (Space marks a mod)', DIM))
+        return tuple(parts)
+    names = ', '.join(s.name for s in sources)
+    files = len(target.files) + sum(len(s.files) for s in sources)
+    parts.extend([('  ←  add ', DIM), (names, 'bold ansigreen'), (f'  ({files} files in total)', DIM)])
+    return tuple(parts)
+
+
+def merge_preview_table(target: InstalledMod, sources: list[InstalledMod]) -> Table:
+    table = Table(box=box.SIMPLE_HEAD, header_style='bold', pad_edge=False,
+                  title='Combine into one mod', title_justify='left')
+    for column in MERGE_COLUMNS:
+        table.add_column(column.title, no_wrap=True, overflow='ellipsis', max_width=column.max_width)
+    for row in (merge_row(target, 'keep'), *(merge_row(s, 'add') for s in sources)):
+        table.add_row(*(cell.rich_text() for cell in row.cells))
+    return table
 
 
 def archive_row(info, installed: bool) -> PickItem:

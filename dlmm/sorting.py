@@ -42,7 +42,7 @@ ARCHIVE_SORTS = (
 KINDS = {
     'mods': (MOD_SORTS, MOD_SETTING, modtable.MOD_COLUMNS),
     'archives': (ARCHIVE_SORTS, ARCHIVE_SETTING, modtable.ARCHIVE_COLUMNS),
-    'merge': ((BY_SIMILARITY, *MOD_SORTS), MERGE_SETTING, modtable.MOD_COLUMNS),
+    'merge': ((BY_SIMILARITY, *MOD_SORTS), MERGE_SETTING, modtable.MERGE_COLUMNS),
 }
 
 

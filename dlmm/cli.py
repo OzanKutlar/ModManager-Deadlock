@@ -458,6 +458,10 @@ def _combine_pair(a: InstalledMod, b: InstalledMod) -> None:
         warn('Nothing changed.')
         return
     source = b if choice.value.mod_id == a.mod_id else a
+    _show_merge_preview(choice.value, [source])
+    if not confirm('Combine these into one mod?', default=True):
+        warn('Nothing changed.')
+        return
     record = merger.merge(choice.value, [source])
     ok(f'Combined into [bold]{escape(record.name)}[/bold] ({len(record.files)} files)')
     _offer_pack(record)
@@ -839,23 +843,96 @@ def cmd_conflicts(args) -> int:
     return 0
 
 
+def _marked(chosen: list[str], by_id: dict) -> list[InstalledMod]:
+    return [by_id[mod_id] for mod_id in chosen if mod_id in by_id]
+
+
+def _toggle_mark(chosen: list[str], mod_id: str) -> str:
+    """Mark or unmark a mod for combining; returns the verb for the status line."""
+    if mod_id in chosen:
+        chosen.remove(mod_id)
+        return 'Unmarked'
+    if len(chosen) >= merger.MAX_SOURCES:
+        return f'Limit of {merger.MAX_SOURCES} reached, not marked:'
+    chosen.append(mod_id)
+    return 'Marked'
+
+
+def _merge_items(target: InstalledMod, candidates: list, chosen: list[str]) -> list[PickItem]:
+    count = len(chosen)
+    if count:
+        done = f'✔ Combine {count} mod(s) into {target.name}'
+    else:
+        done = 'Combine… (mark mods first with Space or Enter)'
+    items = [modtable.merge_row(target, 'keep'), PickItem(done, '', DONE, pinned=True)]
+    marked = set(chosen)
+    items.extend(modtable.merge_row(m, 'add' if m.mod_id in marked else '', hit) for m, hit in candidates)
+    return items
+
+
+def _merge_marker(target: InstalledMod, candidates: list, chosen: list[str], by_id: dict):
+    def _on_space(item: PickItem) -> SpaceResult | None:
+        mod = item.value
+        if not isinstance(mod, InstalledMod) or mod.mod_id == target.mod_id:
+            return None
+        verb = _toggle_mark(chosen, mod.mod_id)
+        summary = modtable.merge_summary(target, _marked(chosen, by_id))
+        return SpaceResult(_merge_items(target, candidates, chosen), f'{verb} {mod.name}', summary)
+    return _on_space
+
+
 def _pick_merge_sources(mods: list[InstalledMod], target: InstalledMod) -> list[InstalledMod]:
-    chosen: list[InstalledMod] = []
-    for _ in range(merger.MAX_SOURCES):
-        taken = {m.mod_id for m in chosen}
-        remaining = [(m, hit) for m, hit in merger.merge_candidates(mods, target) if m.mod_id not in taken]
-        if not remaining:
-            return chosen
-        items = [PickItem(f'Done ({len(chosen)} selected)', '', DONE, pinned=True)]
-        items.extend(modtable.mod_row(m, modtable.SIMILAR_NOTE if hit else ()) for m, hit in remaining)
-        choice = sorting.pick_sorted(f'Combine into {target.name}: pick mods, then Done', items, 'merge',
-                                     default_index=0 if chosen else 1)
+    """One table: Space or Enter marks mods (☑ add); the pinned Combine row finishes."""
+    candidates = merger.merge_candidates(mods, target)
+    if not candidates:
+        return []
+    by_id = {m.mod_id: m for m, _hit in candidates}
+    chosen: list[str] = []
+    on_space = _merge_marker(target, candidates, chosen, by_id)
+    title = f'Step 2/2 · Combine into {target.name}: Space or Enter marks mods, then choose Combine'
+    focus = None
+    for _ in range(MAX_MENU_ROUNDS):
+        items = _merge_items(target, candidates, chosen)
+        index = next((i for i, item in enumerate(items) if focus and item.key == focus), 2)
+        choice = sorting.pick_sorted(title, items, 'merge', default_index=index,
+                                     summary=modtable.merge_summary(target, _marked(chosen, by_id)),
+                                     on_space=on_space)
         if choice is None:
             return []
         if choice.value is DONE:
-            return chosen
-        chosen.append(choice.value)
-    return chosen
+            if chosen:
+                return _marked(chosen, by_id)
+            warn('Mark at least one mod first (Space or Enter on its row).')
+            continue
+        if not isinstance(choice.value, InstalledMod) or choice.value.mod_id == target.mod_id:
+            continue
+        verb = _toggle_mark(chosen, choice.value.mod_id)
+        dim(f'{escape(verb)} {escape(choice.value.name)}')
+        focus = choice.value.mod_id
+    return _marked(chosen, by_id)
+
+
+def _merge_warnings(target: InstalledMod, sources: list[InstalledMod]) -> list[str]:
+    notes = []
+    state = 'enabled' if target.enabled else 'disabled'
+    keep_hero = target.hero if heroes.is_hero(target.hero) else 'no character'
+    for source in sources:
+        if source.enabled != target.enabled:
+            notes.append(f'{source.name} will be {state} to match {target.name}.')
+        if heroes.is_hero(source.hero) and source.hero != target.hero:
+            notes.append(f'{source.name} is for {source.hero}; the combined mod keeps {keep_hero}.')
+    if any(m.packed_from for m in (target, *sources)):
+        notes.append('Packed mods lose pack --undo when combined.')
+    return notes
+
+
+def _show_merge_preview(target: InstalledMod, sources: list[InstalledMod]) -> None:
+    console.print(modtable.merge_preview_table(target, sources))
+    files = len(target.files) + sum(len(s.files) for s in sources)
+    state = 'enabled' if target.enabled else 'disabled'
+    info(f'Result: one mod, [bold]{escape(target.name)}[/bold], with {files} files, {state}.')
+    for note in _merge_warnings(target, sources):
+        warn(escape(note))
 
 
 def cmd_merge(args) -> int:
@@ -863,16 +940,16 @@ def cmd_merge(args) -> int:
     if len(mods) < 2:
         info('You need at least two installed mods to combine.')
         return 0
-    title = 'Select the mod to keep (others are merged into it)'
+    title = 'Step 1/2 · Pick the mod to keep (the others are merged into it)'
     target = _select_mod(mods, getattr(args, 'target', None), title, EMPTY_MODS)
     if target is None:
         return 0
     sources = _pick_merge_sources(mods, target)
     if not sources:
-        warn('Nothing selected; nothing changed.')
+        warn('Nothing marked; nothing changed.')
         return 0
-    names = ', '.join(s.name for s in sources)
-    if not confirm(f'Combine {names} into {target.name}?', default=True):
+    _show_merge_preview(target, sources)
+    if not confirm('Combine these into one mod?', default=True):
         warn('Cancelled.')
         return 0
     new_name = _ask_optional_text(f'Name for the combined mod (Enter keeps {target.name}):')
